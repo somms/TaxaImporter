@@ -1,0 +1,14 @@
+{
+  "usageKey": 5404801,
+  "acceptedUsageKey": 3146791,
+  "scientificName": "Conyza canadensis (L.) Cronquist",
+  "canonicalName": "Conyza canadensis",
+  "rank": "SPECIES",
+  "status": "SYNONYM",
+  "confidence": 97,
+  "matchType": "EXACT",
+  "genus": "Erigeron",
+  "species": "Erigeron canadensis",
+  "speciesKey": 3146791,
+  "synonym": true
+}

@@ -254,7 +254,16 @@ There are several processors, depending on the operations to perform with the es
   - Finds a species match in GBIF using its API
   - **Path**: /GBIF/GBIFSpeciesProcessor
   - **Options**:
-    - `datasetKey`: The GBIF species checklist dataset key to restrict the search. If omitted, the default GBIF backbone will be used.
+    - `gbif_resolution_mode`: `search` (default, `/v1/species/search`, historic BV pipelines) or `match` (`/v1/species/match`). For WFO→Backbone / occurrence `taxonKey` use `match`.
+    - `datasetKey`: The GBIF species checklist dataset key to restrict **search**. If omitted, the default GBIF backbone will be used. Not used in `match` mode.
+    - `author_search`: Append authorship to the search query. Ignored in `match` mode.
+    - `match`: Object used only when `gbif_resolution_mode: match`:
+      - `strict`: GBIF `strict` query flag (default `false`).
+      - `reject_genus_keys`: default `false` (same as search: genus/family names can resolve). Set `true` to refuse HIGHERRANK/EXACT genus keys from species-like names (occurrence-safe).
+      - `binomen_retry`: retry `Genus epithet` after a rejected genus match (default `true`; applies when `reject_genus_keys` is true).
+      - `accepted_ranks`: if omitted, any rank is OK (genus → `spec.`, family → `indet.`). For flora/occurrences list `[SPECIES, SUBSPECIES, VARIETY, FORM]`.
+    - Synonyms: both modes follow GBIF to the **accepted** concept (`acceptedKey` / `acceptedUsageKey`).
+    - Match-mode CSV extras: `gbif_match_type`, `gbif_rank`, `gbif_resolution`, `gbif_match_note`.
 - **GNVerifier Species Processor**:
     - Verifies scientific names using GNVerifier (https://github.con/gnames/gnverifier) from GNames, using fuzzy algorithms to match species names and authors. Very helpful to solve typographic errors in source data. It can be used with a variety of data sources.
     - **Path**: /GNames/GNSpeciesProcessor

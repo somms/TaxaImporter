@@ -9,8 +9,13 @@ class GBIFSpeciesParser extends AbstractSpeciesParser
 
     protected function parseInput()
     {
-        // De base nos quedamos con el nombre canónico
-        $taxonName = $this->input['canonicalName'] ?? end($this->input['higherClassificationMap']);
+        $taxonName = $this->input['canonicalName']
+            ?? $this->input['scientificName']
+            ?? null;
+        if ($taxonName === null && !empty($this->input['higherClassificationMap']) && is_array($this->input['higherClassificationMap'])) {
+            $taxonName = end($this->input['higherClassificationMap']);
+        }
+        $taxonName = (string) $taxonName;
 
         // Ahora le ponemos el epíteto en función de su grado
 
@@ -22,8 +27,8 @@ class GBIFSpeciesParser extends AbstractSpeciesParser
                 $taxonName .= " spec.";
             }
         }
-        $species = new GBIFSpecies($taxonName, '', $this->input['authorship']);
-        $species->setRemoteId($this->input['key']);
+        $species = new GBIFSpecies($taxonName, '', (string) ($this->input['authorship'] ?? ''));
+        $species->setRemoteId((string) ($this->input['key'] ?? ''));
         return $species;
     }
 }
