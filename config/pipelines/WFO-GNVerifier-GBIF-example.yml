@@ -1,0 +1,14 @@
+default:
+  name: 'WFO via GNVerifier, then GBIF Backbone match'
+  remote:
+    processor: GNames\GNWFOSpeciesProcessor
+  input:
+    type: csv
+    name: wfo_input_csv
+    parser: SimpleSpeciesParser
+  output_ok:
+    type: pipeline
+    path: WFO-GNVerifier-GBIF-backbone
+  output_errors:
+    type: csv
+    path: ./data/output/WFO_gnverifier_errors.csv

@@ -1,0 +1,22 @@
+default:
+  name: 'GBIF Backbone /v1/species/match after WFO (occurrence-safe keys)'
+  remote:
+    processor: GBIF\GBIFSpeciesProcessor
+    options:
+      gbif_resolution_mode: match
+      author_search: false
+      match:
+        strict: false
+        reject_genus_keys: true
+        binomen_retry: true
+        accepted_ranks: [SPECIES, SUBSPECIES, VARIETY, FORM]
+  input:
+    type: csv
+    name: null
+    parser: SimpleSpeciesParser
+  output_ok:
+    type: csv
+    path: ./data/output/WFO_GBIF_ok.csv
+  output_errors:
+    type: csv
+    path: ./data/output/WFO_GBIF_errors.csv
