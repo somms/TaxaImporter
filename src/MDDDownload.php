@@ -18,6 +18,7 @@ if (PHP_SAPI !== 'cli') {
 
 require_once __DIR__ . '/../vendor/autoload.php';
 
+use Somms\BV2Observation\Import\ChecklistRefreshMetadata;
 use Somms\BV2Observation\Import\RunnerImportDatabase;
 
 echo "=== Descarga e importación MDD ===\n";
@@ -405,5 +406,18 @@ ensureMddSynonymIndexes($pdo, $synTable);
 
 RunnerImportDatabase::grantRunnerReadOnly($pdo, $speciesTable);
 RunnerImportDatabase::grantRunnerReadOnly($pdo, $synTable);
+
+$speciesCount = (int) $pdo->query(sprintf('SELECT COUNT(*) FROM "%s"', str_replace('"', '""', $speciesTable)))->fetchColumn();
+$synCount = (int) $pdo->query(sprintf('SELECT COUNT(*) FROM "%s"', str_replace('"', '""', $synTable)))->fetchColumn();
+$version = ChecklistRefreshMetadata::extractMddVersion($speciesCsv);
+
+ChecklistRefreshMetadata::record($pdo, 'mdd', $speciesCount, [
+    'version' => $version,
+    'speciesRowCount' => $speciesCount,
+    'synonymRowCount' => $synCount,
+    'speciesCsv' => basename($speciesCsv),
+    'synonymsCsv' => basename($synCsv),
+    'downloadUrl' => $url,
+]);
 
 echo "=== Proceso MDD completado con éxito. ===\n";
