@@ -237,6 +237,15 @@ final class ObservationSpeciesImporter
 
             $inserted = $this->insertRowsBatched($rows);
             $this->pdo->commit();
+
+            $groupName = self::SPECIES_GROUPS[$speciesGroupId] ?? (string) $speciesGroupId;
+            ChecklistRefreshMetadata::record(
+                $this->pdo,
+                ChecklistRefreshMetadata::obsKey($speciesGroupId),
+                $inserted,
+                ['speciesGroupId' => $speciesGroupId, 'label' => $groupName]
+            );
+
             return $inserted;
         } catch (Throwable $exception) {
             if ($this->pdo->inTransaction()) {

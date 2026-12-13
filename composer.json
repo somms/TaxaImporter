@@ -22,7 +22,8 @@
 		"php-di/php-di": "^7.0",
 		"symfony/event-dispatcher": "^7.0",
 		"gnames/gnparser": "^1.9",
-		"gnames/gnverifier": "^1.1"
+		"gnames/gnverifier": "^1.1",
+		"openspout/openspout": "^4.28"
     },
 	"autoload": {
 		"psr-4" : {

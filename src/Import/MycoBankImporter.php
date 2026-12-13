@@ -72,7 +72,7 @@ final class MycoBankImporter
         if (!is_file($source)) {
             throw new RuntimeException(
                 "No existe el CSV de MycoBank: {$source}\n" .
-                "Convierte MBList.xlsx a CSV (UTF-8) con LibreOffice o Excel y colócalo ahí.\n" .
+                "Ejecuta php src/MycoBankDownload.php o convierte MBList.xlsx a CSV (UTF-8).\n" .
                 "Ejemplo LibreOffice:\n" .
                 "  soffice --headless --convert-to csv --outdir data/downloaded/MycoBank MBList.xlsx"
             );
@@ -110,6 +110,13 @@ final class MycoBankImporter
             $this->ensureIndexes();
             $this->pdo->exec(sprintf('ANALYZE %s', $this->quoteIdentifier($this->tableName)));
             RunnerImportDatabase::grantRunnerReadOnly($this->pdo, $this->tableName);
+
+            ChecklistRefreshMetadata::record(
+                $this->pdo,
+                'mycobank',
+                $rowCount,
+                ['table' => $this->tableName]
+            );
 
             return $rowCount;
         } finally {
