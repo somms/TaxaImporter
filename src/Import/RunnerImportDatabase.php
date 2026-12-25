@@ -74,6 +74,10 @@ final class RunnerImportDatabase
 
     public static function grantRunnerReadOnly(PDO $pdo, string $tableName): void
     {
+        if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
+            return;
+        }
+
         $role = getenv('TAXAIMPORTER_RUNNER_RO_ROLE');
         if (!is_string($role) || $role === '') {
             $role = 'runner_ro';

@@ -1,0 +1,7 @@
+lynx_reptiles_database:
+  type: 'database'
+  dsn: 'pgsql:host=localhost;port=25432;dbname=waarneming'
+  username: 'docker'
+  password: 'docker'
+  table_name: 'lynx_reptiles'
+  key_fieldname: 'cat_name'

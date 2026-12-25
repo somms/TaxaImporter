@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Somms\BV2Observation\Import;
 
 use OpenSpout\Common\Entity\Row;
+use OpenSpout\Reader\XLSX\Options as XlsxOptions;
 use OpenSpout\Reader\XLSX\Reader;
 use OpenSpout\Writer\CSV\Options as CsvOptions;
 use OpenSpout\Writer\CSV\Writer;
@@ -15,7 +16,7 @@ use RuntimeException;
  */
 final class MycoBankXlsxConverter
 {
-    public function convertFirstSheetToCsv(string $xlsxPath, string $csvPath): void
+    public function convertFirstSheetToCsv(string $xlsxPath, string $csvPath, ?string $tempFolder = null): void
     {
         if (!is_file($xlsxPath)) {
             throw new RuntimeException("No existe el XLSX de MycoBank: {$xlsxPath}");
@@ -26,7 +27,15 @@ final class MycoBankXlsxConverter
             throw new RuntimeException("No se pudo crear el directorio: {$parent}");
         }
 
-        $reader = new Reader();
+        $xlsxOptions = new XlsxOptions();
+        if ($tempFolder !== null && $tempFolder !== '') {
+            if (!is_dir($tempFolder) && !mkdir($tempFolder, 0777, true) && !is_dir($tempFolder)) {
+                throw new RuntimeException("No se pudo crear el temp de OpenSpout: {$tempFolder}");
+            }
+            $xlsxOptions->setTempFolder($tempFolder);
+        }
+
+        $reader = new Reader($xlsxOptions);
         $reader->open($xlsxPath);
 
         $csvOptions = new CsvOptions();

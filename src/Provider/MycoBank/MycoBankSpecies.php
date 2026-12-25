@@ -29,24 +29,19 @@ final class MycoBankSpecies extends RemoteSpecies
             return $this->remoteResult($row);
         }
 
-        if (preg_match('/^([A-Z][a-z-]+)\s+(?:spec\.|sp\.)$/', $speciesName, $matches)
-            && $repository->hasTaxon($matches[1])) {
-            return [
-                'taxon_name' => $speciesName,
-                'mycobank_number' => $speciesName,
-                'authors_abbreviated' => '',
-                'synonym' => false,
-            ];
+        // Observation placeholders: "Genus spec." / "Family indet." → match higher taxon in MycoBank.
+        if (preg_match('/^([A-Z][a-z-]+)\s+(?:spec\.|sp\.)$/', $speciesName, $matches)) {
+            $row = $repository->findResolvedByName($matches[1]);
+            if ($row !== null) {
+                return $this->remoteResult($row);
+            }
         }
 
-        if (preg_match('/^(.+)\s+indet\.$/i', $speciesName, $matches)
-            && $repository->hasTaxon(trim($matches[1]))) {
-            return [
-                'taxon_name' => $speciesName,
-                'mycobank_number' => $speciesName,
-                'authors_abbreviated' => '',
-                'synonym' => false,
-            ];
+        if (preg_match('/^(.+)\s+indet\.$/i', $speciesName, $matches)) {
+            $row = $repository->findResolvedByName(trim($matches[1]));
+            if ($row !== null) {
+                return $this->remoteResult($row);
+            }
         }
 
         return false;

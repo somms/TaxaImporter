@@ -63,9 +63,8 @@ final class MycoBankImporter
 
     public function resolveCsvPath(?string $source = null): string
     {
-        $this->ensureDirectory($this->downloadDirectory);
-
         if ($source === null || $source === '') {
+            $this->ensureDirectory($this->downloadDirectory);
             $source = $this->downloadDirectory . DIRECTORY_SEPARATOR . self::DEFAULT_CSV_NAME;
         }
 

@@ -11,6 +11,13 @@ class CSVDataOutput implements DataOutputInterface
      */
     protected $csvFile;
 
+    /**
+     * Column order locked from the first written data row (header keys).
+     *
+     * @var list<string>|null
+     */
+    protected $headerKeys = null;
+
     const DEFAULT_DELIMITER = ',';
 
 
@@ -21,6 +28,32 @@ class CSVDataOutput implements DataOutputInterface
 
     public function put($inputRow)
     {
-        $this->csvFile->fputcsv($inputRow, self::DEFAULT_DELIMITER);
+        if (!is_array($inputRow)) {
+            $this->csvFile->fputcsv([$inputRow], self::DEFAULT_DELIMITER);
+            return;
+        }
+
+        if ($this->headerKeys === null) {
+            $this->headerKeys = array_keys($inputRow);
+            if ($this->isFileEmpty()) {
+                $this->csvFile->fputcsv($this->headerKeys, self::DEFAULT_DELIMITER);
+            }
+        }
+
+        $ordered = [];
+        foreach ($this->headerKeys as $key) {
+            $ordered[] = array_key_exists($key, $inputRow) ? $inputRow[$key] : '';
+        }
+        $this->csvFile->fputcsv($ordered, self::DEFAULT_DELIMITER);
+    }
+
+    private function isFileEmpty(): bool
+    {
+        $path = $this->csvFile->getPathname();
+        if (!is_file($path)) {
+            return true;
+        }
+        clearstatcache(true, $path);
+        return filesize($path) === 0;
     }
 }

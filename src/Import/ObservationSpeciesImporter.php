@@ -5,13 +5,16 @@ declare(strict_types=1);
 namespace Somms\BV2Observation\Import;
 
 use PDO;
-use PDOException;
 use RuntimeException;
 use Throwable;
 
 /**
  * Importa listados de especies de Observation.org (CSV o SQLite)
- * a la tabla local obs_species, reemplazando solo el grupo indicado.
+ * a la tabla local obs_species.
+ *
+ * Con speciesgroup_id: reemplaza solo ese grupo.
+ * Sin speciesgroup_id: importa todos los grupos presentes en el fichero
+ * (el id de grupo viene por taxón: species."group" / columna group o speciesgroup_id).
  */
 final class ObservationSpeciesImporter
 {
@@ -69,72 +72,76 @@ final class ObservationSpeciesImporter
         ]);
 
         $this->assertSqliteSchema($sqlite);
-        $detectedGroupId = $this->detectSqliteGroupId($sqlite);
-        $speciesGroupId = $speciesGroupId ?? $detectedGroupId;
-        if ($speciesGroupId === null) {
-            throw new RuntimeException('No se pudo determinar speciesgroup_id desde el SQLite.');
-        }
-        if ($detectedGroupId !== null && $detectedGroupId !== $speciesGroupId) {
-            throw new RuntimeException(
-                "El SQLite pertenece al grupo {$detectedGroupId}, pero se solicitó {$speciesGroupId}."
-            );
+
+        $groupNameById = [];
+        foreach ($sqlite->query('SELECT id, name FROM species_group') as $groupRow) {
+            $gid = (int) $groupRow['id'];
+            $groupNameById[$gid] = $this->nullableString($groupRow['name'] ?? null)
+                ?? self::SPECIES_GROUPS[$gid]
+                ?? (string) $gid;
         }
 
-        $groupName = self::SPECIES_GROUPS[$speciesGroupId]
-            ?? $this->detectSqliteGroupName($sqlite)
-            ?? (string) $speciesGroupId;
+        if ($speciesGroupId !== null && !$this->sqliteHasGroup($sqlite, $speciesGroupId)) {
+            throw new RuntimeException(
+                "El SQLite no contiene el speciesgroup_id {$speciesGroupId}."
+            );
+        }
 
         $familyById = [];
         foreach ($sqlite->query('SELECT id, scientific_name FROM family') as $familyRow) {
             $familyById[(string) $familyRow['id']] = $this->nullableString($familyRow['scientific_name'] ?? null);
         }
 
-        $statement = $sqlite->prepare(<<<SQL
-            SELECT
-                s.id,
-                s.name,
-                s.scientific_name,
-                s.type,
-                s.parent,
-                s.euring,
-                s.authority,
-                s.rank,
-                st.name AS type_name
-            FROM species s
-            LEFT JOIN species_type st ON st.id = s.type
-            WHERE s."group" = :group_id
-            ORDER BY s.id
-            SQL);
-        $statement->execute([':group_id' => $speciesGroupId]);
-
-        $rows = [];
-        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
-            $rankKey = isset($row['rank']) && $row['rank'] !== '' ? (string) $row['rank'] : null;
-            $rows[] = [
-                'id' => (int) $row['id'],
-                'name_common' => $this->nullableString($row['name'] ?? null),
-                'name_scientific' => $this->nullableString($row['scientific_name'] ?? null),
-                'freq' => null,
-                'speciesgroup_id' => $speciesGroupId,
-                'SPECIESGROUP' => $groupName,
-                'type_name' => $this->nullableString($row['type_name'] ?? null),
-                'euring' => (int) ($row['euring'] ?? 0),
-                'family' => $rankKey !== null ? ($familyById[$rankKey] ?? null) : null,
-                'AUTHOR' => $this->nullableString($row['authority'] ?? null),
-                'status' => null,
-                'refer_to' => (int) ($row['parent'] ?? 0),
-            ];
+        $groupIds = $speciesGroupId !== null
+            ? [$speciesGroupId]
+            : $this->listSqliteGroupIds($sqlite);
+        if ($groupIds === []) {
+            throw new RuntimeException('El SQLite no contiene grupos de especies para importar.');
         }
 
-        return $this->replaceGroupRows($speciesGroupId, $rows);
+        ChecklistRefreshMetadata::ensureTable($this->pdo);
+
+        $totalInserted = 0;
+        foreach ($groupIds as $groupId) {
+            $groupName = self::SPECIES_GROUPS[$groupId]
+                ?? $groupNameById[$groupId]
+                ?? (string) $groupId;
+
+            $deleted = $this->deleteByGroupIds([$groupId]);
+            echo "Grupo {$groupId} ({$groupName}): eliminadas {$deleted} filas previas.\n";
+
+            $inserted = $this->importSqliteGroupStreaming(
+                $sqlite,
+                $groupId,
+                $groupNameById,
+                $familyById
+            );
+            if ($inserted === 0) {
+                if ($speciesGroupId !== null) {
+                    throw new RuntimeException("No hay filas para importar en el grupo {$groupId}.");
+                }
+                continue;
+            }
+
+            ChecklistRefreshMetadata::record(
+                $this->pdo,
+                ChecklistRefreshMetadata::obsKey($groupId),
+                $inserted,
+                ['speciesGroupId' => $groupId, 'label' => $groupName]
+            );
+            $totalInserted += $inserted;
+            echo "Grupo {$groupId} ({$groupName}): {$inserted} filas importadas.\n";
+        }
+
+        if ($totalInserted === 0) {
+            throw new RuntimeException('No hay filas para importar.');
+        }
+
+        return $totalInserted;
     }
 
     public function importCsv(string $csvFile, ?int $speciesGroupId = null): int
     {
-        if ($speciesGroupId === null) {
-            throw new RuntimeException('Para CSV es obligatorio indicar speciesgroup_id.');
-        }
-
         $handle = fopen($csvFile, 'rb');
         if ($handle === false) {
             throw new RuntimeException("No se puede abrir el CSV: {$csvFile}");
@@ -155,13 +162,17 @@ final class ObservationSpeciesImporter
             $columnMap = [
                 'id' => array_search('id', $header, true),
                 'name' => array_search('name', $header, true),
-                'scientific_name' => array_search('scientific name', $header, true),
+                'name_common' => array_search('name_common', $header, true),
+                'scientific_name' => $this->findHeaderIndex($header, ['scientific name', 'name_scientific']),
                 'type' => array_search('type', $header, true),
-                'parent_species_id' => array_search('parent species id', $header, true),
+                'type_name' => array_search('type_name', $header, true),
+                'parent_species_id' => $this->findHeaderIndex($header, ['parent species id', 'refer_to']),
                 'family' => array_search('family', $header, true),
                 'group' => array_search('group', $header, true),
-                'authority' => array_search('authority', $header, true),
-                'rarity' => array_search('rarity', $header, true),
+                'speciesgroup_id' => array_search('speciesgroup_id', $header, true),
+                'SPECIESGROUP' => array_search('SPECIESGROUP', $header, true),
+                'authority' => $this->findHeaderIndex($header, ['authority', 'AUTHOR']),
+                'rarity' => $this->findHeaderIndex($header, ['rarity', 'freq']),
                 'status' => array_search('status', $header, true),
                 'euring' => array_search('euring', $header, true),
             ];
@@ -170,28 +181,49 @@ final class ObservationSpeciesImporter
                 throw new RuntimeException('El CSV no tiene las columnas id / scientific name.');
             }
 
-            $groupName = self::SPECIES_GROUPS[$speciesGroupId] ?? (string) $speciesGroupId;
+            $hasGroupColumn = $columnMap['speciesgroup_id'] !== false || $columnMap['group'] !== false;
+            if ($speciesGroupId === null && !$hasGroupColumn) {
+                throw new RuntimeException(
+                    'Para CSV sin speciesgroup_id es obligatorio que el fichero tenga columna group o speciesgroup_id.'
+                );
+            }
+
             $rows = [];
+            $lineNo = 1;
             while (($row = fgetcsv($handle, 0, $delimiter, '"', '\\')) !== false) {
+                $lineNo++;
                 if ($this->isEmptyRow($row)) {
                     continue;
                 }
-                $csvGroup = $columnMap['group'] !== false
-                    ? $this->nullableString($row[$columnMap['group']] ?? null)
-                    : null;
+
+                $resolved = $this->resolveCsvGroup(
+                    $row,
+                    $columnMap,
+                    $speciesGroupId,
+                    $lineNo
+                );
+                if ($resolved === null) {
+                    // Filtered out when importing a single explicit group.
+                    continue;
+                }
+                [$rowGroupId, $rowGroupLabel] = $resolved;
+
+                $nameCommonIdx = $columnMap['name'] !== false ? $columnMap['name'] : $columnMap['name_common'];
+                $typeNameIdx = $columnMap['type_name'] !== false ? $columnMap['type_name'] : $columnMap['type'];
+
                 $rows[] = [
                     'id' => (int) ($row[$columnMap['id']] ?? 0),
-                    'name_common' => $columnMap['name'] !== false
-                        ? $this->nullableString($row[$columnMap['name']] ?? null)
+                    'name_common' => $nameCommonIdx !== false
+                        ? $this->nullableString($row[$nameCommonIdx] ?? null)
                         : null,
                     'name_scientific' => $this->nullableString($row[$columnMap['scientific_name']] ?? null),
                     'freq' => ($columnMap['rarity'] !== false && ($row[$columnMap['rarity']] ?? '') !== '')
                         ? (int) $row[$columnMap['rarity']]
                         : null,
-                    'speciesgroup_id' => $speciesGroupId,
-                    'SPECIESGROUP' => $csvGroup ?? $groupName,
-                    'type_name' => $columnMap['type'] !== false
-                        ? $this->nullableString($row[$columnMap['type']] ?? null)
+                    'speciesgroup_id' => $rowGroupId,
+                    'SPECIESGROUP' => $rowGroupLabel,
+                    'type_name' => $typeNameIdx !== false
+                        ? $this->nullableString($row[$typeNameIdx] ?? null)
                         : null,
                     'euring' => ($columnMap['euring'] !== false && ($row[$columnMap['euring']] ?? '') !== '')
                         ? (int) $row[$columnMap['euring']]
@@ -214,39 +246,65 @@ final class ObservationSpeciesImporter
             fclose($handle);
         }
 
-        return $this->replaceGroupRows($speciesGroupId, $rows);
+        return $this->replaceRowsByGroup($rows);
     }
 
     /**
      * @param list<array<string, mixed>> $rows
      */
-    private function replaceGroupRows(int $speciesGroupId, array $rows): int
+    private function replaceRowsByGroup(array $rows): int
     {
         if ($rows === []) {
-            throw new RuntimeException("No hay filas para importar en el grupo {$speciesGroupId}.");
+            throw new RuntimeException('No hay filas para importar.');
         }
+
+        /** @var array<int, list<array<string, mixed>>> $byGroup */
+        $byGroup = [];
+        foreach ($rows as $row) {
+            $gid = (int) $row['speciesgroup_id'];
+            $byGroup[$gid][] = $row;
+        }
+        ksort($byGroup);
+
+        return $this->commitGroupedRows($byGroup);
+    }
+
+    /**
+     * Observation taxon ids are global. Delete all groups being replaced up front, then upsert
+     * so seed/demo rows (or taxa that changed group) cannot trip the primary key.
+     *
+     * @param array<int, list<array<string, mixed>>> $rowsByGroup
+     */
+    private function commitGroupedRows(array $rowsByGroup): int
+    {
+        ChecklistRefreshMetadata::ensureTable($this->pdo);
+
+        $groupIds = array_map('intval', array_keys($rowsByGroup));
+        sort($groupIds);
 
         $this->pdo->beginTransaction();
         try {
-            $delete = $this->pdo->prepare(
-                "DELETE FROM {$this->tableName} WHERE speciesgroup_id = :speciesgroup_id"
-            );
-            $delete->execute([':speciesgroup_id' => $speciesGroupId]);
-            $deleted = $delete->rowCount();
-            echo "Eliminadas {$deleted} filas previas del grupo {$speciesGroupId}.\n";
+            $deletedGroups = $this->deleteByGroupIds($groupIds);
+            echo "Eliminadas {$deletedGroups} filas previas de grupos [" . implode(', ', $groupIds) . "].\n";
 
-            $inserted = $this->insertRowsBatched($rows);
+            $totalInserted = 0;
+            foreach ($rowsByGroup as $groupId => $groupRows) {
+                $inserted = $this->insertRowsBatched($groupRows);
+                $totalInserted += $inserted;
+
+                $groupName = self::SPECIES_GROUPS[$groupId]
+                    ?? $this->nullableString($groupRows[0]['SPECIESGROUP'] ?? null)
+                    ?? (string) $groupId;
+                ChecklistRefreshMetadata::record(
+                    $this->pdo,
+                    ChecklistRefreshMetadata::obsKey((int) $groupId),
+                    $inserted,
+                    ['speciesGroupId' => (int) $groupId, 'label' => $groupName]
+                );
+            }
+
             $this->pdo->commit();
-
-            $groupName = self::SPECIES_GROUPS[$speciesGroupId] ?? (string) $speciesGroupId;
-            ChecklistRefreshMetadata::record(
-                $this->pdo,
-                ChecklistRefreshMetadata::obsKey($speciesGroupId),
-                $inserted,
-                ['speciesGroupId' => $speciesGroupId, 'label' => $groupName]
-            );
-
-            return $inserted;
+            return $totalInserted;
         } catch (Throwable $exception) {
             if ($this->pdo->inTransaction()) {
                 $this->pdo->rollBack();
@@ -256,16 +314,44 @@ final class ObservationSpeciesImporter
     }
 
     /**
+     * @param list<int> $groupIds
+     */
+    private function deleteByGroupIds(array $groupIds): int
+    {
+        if ($groupIds === []) {
+            return 0;
+        }
+        $placeholders = [];
+        $params = [];
+        foreach (array_values($groupIds) as $i => $groupId) {
+            $key = ':g' . $i;
+            $placeholders[] = $key;
+            $params[$key] = $groupId;
+        }
+        $sql = sprintf(
+            'DELETE FROM %s WHERE speciesgroup_id IN (%s)',
+            $this->tableName,
+            implode(', ', $placeholders)
+        );
+        $statement = $this->pdo->prepare($sql);
+        $statement->execute($params);
+        return $statement->rowCount();
+    }
+
+    /**
      * @param list<array<string, mixed>> $rows
      */
     private function insertRowsBatched(array $rows, int $batchSize = 500): int
     {
-        $columns = [
-            'id', 'name_common', 'name_scientific', 'protection_level', 'freq', 'speciesgroup_id', 'SPECIESGROUP',
-            'type', 'type_name', 'euring', 'pons', 'SEARCHKEY', 'family', 'AUTHOR', 'checklist', 'status',
-            'refer_to', 'plantlistid', 'name_order',
-        ];
-        $columnSql = implode(', ', $columns);
+        $columns = $this->resolveInsertColumns();
+        if ($columns === []) {
+            throw new RuntimeException(
+                "La tabla {$this->tableName} no tiene columnas reconocidas para importar Observation.org."
+            );
+        }
+
+        $quotedColumns = array_map(fn(string $column): string => $this->quoteIdent($column), $columns);
+        $columnSql = implode(', ', $quotedColumns);
         $inserted = 0;
 
         foreach (array_chunk($rows, $batchSize) as $chunk) {
@@ -277,32 +363,17 @@ final class ObservationSpeciesImporter
                     static fn(string $column): string => ':' . $prefix . $column,
                     $columns
                 )) . ')';
-                $params[$prefix . 'id'] = $row['id'];
-                $params[$prefix . 'name_common'] = $row['name_common'];
-                $params[$prefix . 'name_scientific'] = $row['name_scientific'];
-                $params[$prefix . 'protection_level'] = null;
-                $params[$prefix . 'freq'] = $row['freq'];
-                $params[$prefix . 'speciesgroup_id'] = $row['speciesgroup_id'];
-                $params[$prefix . 'SPECIESGROUP'] = $row['SPECIESGROUP'];
-                $params[$prefix . 'type'] = null;
-                $params[$prefix . 'type_name'] = $row['type_name'];
-                $params[$prefix . 'euring'] = $row['euring'];
-                $params[$prefix . 'pons'] = 0;
-                $params[$prefix . 'SEARCHKEY'] = null;
-                $params[$prefix . 'family'] = $row['family'];
-                $params[$prefix . 'AUTHOR'] = $row['AUTHOR'];
-                $params[$prefix . 'checklist'] = null;
-                $params[$prefix . 'status'] = $row['status'];
-                $params[$prefix . 'refer_to'] = $row['refer_to'];
-                $params[$prefix . 'plantlistid'] = null;
-                $params[$prefix . 'name_order'] = null;
+                foreach ($columns as $column) {
+                    $params[$prefix . $column] = $this->valueForColumn($column, $row);
+                }
             }
 
             $sql = sprintf(
-                'INSERT INTO %s (%s) VALUES %s',
+                'INSERT INTO %s (%s) VALUES %s%s',
                 $this->tableName,
                 $columnSql,
-                implode(', ', $placeholders)
+                implode(', ', $placeholders),
+                $this->onConflictUpsertSql($columns)
             );
             $this->pdo->prepare($sql)->execute($params);
             $inserted += count($chunk);
@@ -310,6 +381,137 @@ final class ObservationSpeciesImporter
         }
 
         return $inserted;
+    }
+
+    /**
+     * @param list<string> $columns
+     */
+    private function onConflictUpsertSql(array $columns): string
+    {
+        $updateColumns = array_values(array_filter(
+            $columns,
+            static fn(string $column): bool => $column !== 'id'
+        ));
+        if ($updateColumns === []) {
+            return ' ON CONFLICT ("id") DO NOTHING';
+        }
+
+        $assignments = array_map(
+            fn(string $column): string => sprintf(
+                '%s = EXCLUDED.%s',
+                $this->quoteIdent($column),
+                $this->quoteIdent($column)
+            ),
+            $updateColumns
+        );
+
+        return ' ON CONFLICT ("id") DO UPDATE SET ' . implode(', ', $assignments);
+    }
+
+    /**
+     * Prefer the Taxa Runner / obs-init schema when present; otherwise the full BV legacy columns.
+     *
+     * @return list<string>
+     */
+    private function resolveInsertColumns(): array
+    {
+        $existing = $this->listTableColumns();
+        if ($existing === []) {
+            return [];
+        }
+
+        $runnerPreferred = [
+            'id', 'name_scientific', 'author', 'speciesgroup_id', 'name_code',
+            'type_name', 'refer_to', 'synonym',
+        ];
+        $legacyPreferred = [
+            'id', 'name_common', 'name_scientific', 'protection_level', 'freq', 'speciesgroup_id', 'SPECIESGROUP',
+            'type', 'type_name', 'euring', 'pons', 'SEARCHKEY', 'family', 'AUTHOR', 'checklist', 'status',
+            'refer_to', 'plantlistid', 'name_order',
+        ];
+
+        $preferred = isset($existing['author']) && !isset($existing['AUTHOR']) && !isset($existing['name_common'])
+            ? $runnerPreferred
+            : $legacyPreferred;
+
+        $columns = [];
+        foreach ($preferred as $column) {
+            if (isset($existing[$column])) {
+                $columns[] = $column;
+            }
+        }
+
+        return $columns;
+    }
+
+    /**
+     * @return array<string, true> column name => true
+     */
+    private function listTableColumns(): array
+    {
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $columns = [];
+
+        if ($driver === 'sqlite') {
+            $statement = $this->pdo->query('PRAGMA table_info(' . $this->quoteIdent($this->tableName) . ')');
+            foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $name = (string) ($row['name'] ?? '');
+                if ($name !== '') {
+                    $columns[$name] = true;
+                }
+            }
+            return $columns;
+        }
+
+        $statement = $this->pdo->prepare(
+            'SELECT column_name FROM information_schema.columns
+             WHERE table_schema = current_schema() AND table_name = :table'
+        );
+        $statement->execute([':table' => $this->tableName]);
+        foreach ($statement->fetchAll(PDO::FETCH_COLUMN) as $name) {
+            $columns[(string) $name] = true;
+        }
+
+        return $columns;
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private function valueForColumn(string $column, array $row): mixed
+    {
+        $typeName = $this->nullableString($row['type_name'] ?? null);
+        $isSynonym = $typeName !== null && strcasecmp($typeName, 'synonym') === 0;
+
+        return match ($column) {
+            'id' => $row['id'],
+            'name_common' => $row['name_common'] ?? null,
+            'name_scientific' => $row['name_scientific'],
+            'protection_level' => null,
+            'freq' => $row['freq'] ?? null,
+            'speciesgroup_id' => $row['speciesgroup_id'],
+            'SPECIESGROUP' => $row['SPECIESGROUP'] ?? null,
+            'type' => null,
+            'type_name' => $typeName,
+            'euring' => $row['euring'] ?? 0,
+            'pons' => 0,
+            'SEARCHKEY' => null,
+            'family' => $row['family'] ?? null,
+            'AUTHOR', 'author' => $row['AUTHOR'] ?? null,
+            'checklist' => null,
+            'status' => $row['status'] ?? null,
+            'refer_to' => ($row['refer_to'] ?? 0) ?: null,
+            'plantlistid' => null,
+            'name_order' => null,
+            'name_code' => null,
+            'synonym' => $isSynonym,
+            default => null,
+        };
+    }
+
+    private function quoteIdent(string $ident): string
+    {
+        return '"' . str_replace('"', '""', $ident) . '"';
     }
 
     private function assertSqliteSchema(PDO $sqlite): void
@@ -324,19 +526,223 @@ final class ObservationSpeciesImporter
         }
     }
 
-    private function detectSqliteGroupId(PDO $sqlite): ?int
+    private function sqliteHasGroup(PDO $sqlite, int $speciesGroupId): bool
     {
-        $value = $sqlite->query('SELECT id FROM species_group LIMIT 1')->fetchColumn();
-        if ($value === false || $value === null || $value === '') {
-            $value = $sqlite->query('SELECT "group" FROM species LIMIT 1')->fetchColumn();
+        $stmt = $sqlite->prepare('SELECT 1 FROM species_group WHERE id = :id LIMIT 1');
+        $stmt->execute([':id' => $speciesGroupId]);
+        if ($stmt->fetchColumn() !== false) {
+            return true;
         }
-        return ($value === false || $value === null || $value === '') ? null : (int) $value;
+        $stmt = $sqlite->prepare('SELECT 1 FROM species WHERE "group" = :id LIMIT 1');
+        $stmt->execute([':id' => $speciesGroupId]);
+        return $stmt->fetchColumn() !== false;
     }
 
-    private function detectSqliteGroupName(PDO $sqlite): ?string
+    /**
+     * @return list<int>
+     */
+    private function listSqliteGroupIds(PDO $sqlite): array
     {
-        $value = $sqlite->query('SELECT name FROM species_group LIMIT 1')->fetchColumn();
-        return ($value === false || $value === null || $value === '') ? null : (string) $value;
+        $ids = [];
+        foreach ($sqlite->query('SELECT DISTINCT "group" AS gid FROM species WHERE "group" IS NOT NULL ORDER BY "group"') as $row) {
+            if ($row['gid'] === null || $row['gid'] === '') {
+                continue;
+            }
+            $ids[] = (int) $row['gid'];
+        }
+        return $ids;
+    }
+
+    /**
+     * Page through SQLite (PDO buffers full result sets) and upsert in small batches.
+     *
+     * @param array<int, string> $groupNameById
+     * @param array<string, ?string> $familyById
+     */
+    private function importSqliteGroupStreaming(
+        PDO $sqlite,
+        int $groupId,
+        array $groupNameById,
+        array $familyById,
+        int $pageSize = 500
+    ): int {
+        $groupName = self::SPECIES_GROUPS[$groupId]
+            ?? $groupNameById[$groupId]
+            ?? (string) $groupId;
+
+        $statement = $sqlite->prepare(<<<'SQL'
+            SELECT
+                s.id,
+                s.name,
+                s.scientific_name,
+                s.type,
+                s.parent,
+                s.euring,
+                s.authority,
+                s.rank,
+                st.name AS type_name
+            FROM species s
+            LEFT JOIN species_type st ON st.id = s.type
+            WHERE s."group" = :group_id
+            ORDER BY s.id
+            LIMIT :limit OFFSET :offset
+            SQL);
+
+        $inserted = 0;
+        $offset = 0;
+        while (true) {
+            $statement->bindValue(':group_id', $groupId, PDO::PARAM_INT);
+            $statement->bindValue(':limit', $pageSize, PDO::PARAM_INT);
+            $statement->bindValue(':offset', $offset, PDO::PARAM_INT);
+            $statement->execute();
+
+            $page = [];
+            while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
+                $rankKey = isset($row['rank']) && $row['rank'] !== '' ? (string) $row['rank'] : null;
+                $page[] = [
+                    'id' => (int) $row['id'],
+                    'name_common' => $this->nullableString($row['name'] ?? null),
+                    'name_scientific' => $this->nullableString($row['scientific_name'] ?? null),
+                    'freq' => null,
+                    'speciesgroup_id' => $groupId,
+                    'SPECIESGROUP' => $groupName,
+                    'type_name' => $this->nullableString($row['type_name'] ?? null),
+                    'euring' => (int) ($row['euring'] ?? 0),
+                    'family' => $rankKey !== null ? ($familyById[$rankKey] ?? null) : null,
+                    'AUTHOR' => $this->nullableString($row['authority'] ?? null),
+                    'status' => null,
+                    'refer_to' => (int) ($row['parent'] ?? 0),
+                ];
+            }
+            $statement->closeCursor();
+
+            if ($page === []) {
+                break;
+            }
+
+            $this->pdo->beginTransaction();
+            try {
+                $inserted += $this->insertRowsBatched($page, $pageSize);
+                $this->pdo->commit();
+            } catch (Throwable $exception) {
+                if ($this->pdo->inTransaction()) {
+                    $this->pdo->rollBack();
+                }
+                throw $exception;
+            }
+
+            if (count($page) < $pageSize) {
+                break;
+            }
+            $offset += $pageSize;
+        }
+
+        return $inserted;
+    }
+
+    /**
+     * @param list<string> $header
+     * @param list<string> $candidates
+     */
+    private function findHeaderIndex(array $header, array $candidates): int|false
+    {
+        foreach ($candidates as $candidate) {
+            $idx = array_search($candidate, $header, true);
+            if ($idx !== false) {
+                return $idx;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param list<null|string> $row
+     * @param array<string, int|false> $columnMap
+     * @return array{0:int,1:string}|null Null when row is filtered out for a single-group import.
+     */
+    private function resolveCsvGroup(
+        array $row,
+        array $columnMap,
+        ?int $requestedGroupId,
+        int $lineNo
+    ): ?array {
+        $fromIdCol = null;
+        if ($columnMap['speciesgroup_id'] !== false) {
+            $raw = trim((string) ($row[$columnMap['speciesgroup_id']] ?? ''));
+            if ($raw !== '' && ctype_digit($raw)) {
+                $fromIdCol = (int) $raw;
+            }
+        }
+
+        $groupRaw = null;
+        if ($columnMap['group'] !== false) {
+            $groupRaw = $this->nullableString($row[$columnMap['group']] ?? null);
+        }
+
+        $labelFromCol = null;
+        if ($columnMap['SPECIESGROUP'] !== false) {
+            $labelFromCol = $this->nullableString($row[$columnMap['SPECIESGROUP']] ?? null);
+        }
+
+        $resolvedId = $fromIdCol;
+        $resolvedLabel = $labelFromCol;
+
+        if ($resolvedId === null && $groupRaw !== null) {
+            if (ctype_digit($groupRaw)) {
+                $resolvedId = (int) $groupRaw;
+            } else {
+                $mapped = $this->mapGroupLabelToId($groupRaw);
+                if ($mapped !== null) {
+                    $resolvedId = $mapped;
+                    $resolvedLabel = $resolvedLabel ?? $groupRaw;
+                } elseif ($requestedGroupId !== null) {
+                    // Mono-grupo legacy: columna group es solo etiqueta.
+                    $resolvedId = $requestedGroupId;
+                    $resolvedLabel = $resolvedLabel ?? $groupRaw;
+                } else {
+                    throw new RuntimeException(
+                        "Línea {$lineNo}: no se pudo resolver speciesgroup_id desde group=\"{$groupRaw}\"."
+                    );
+                }
+            }
+        }
+
+        if ($resolvedId === null) {
+            if ($requestedGroupId !== null) {
+                $resolvedId = $requestedGroupId;
+            } else {
+                throw new RuntimeException(
+                    "Línea {$lineNo}: falta speciesgroup_id/group resoluble."
+                );
+            }
+        }
+
+        if ($requestedGroupId !== null && $resolvedId !== $requestedGroupId) {
+            // Fichero multi-grupo: solo importar el solicitado.
+            if ($fromIdCol !== null || ($groupRaw !== null && ctype_digit($groupRaw))) {
+                return null;
+            }
+            // Sin id numérico en fila: forzar el solicitado (CSV mono-grupo con etiqueta).
+            $resolvedId = $requestedGroupId;
+        }
+
+        $resolvedLabel = $resolvedLabel
+            ?? self::SPECIES_GROUPS[$resolvedId]
+            ?? ($groupRaw !== null && !ctype_digit($groupRaw) ? $groupRaw : null)
+            ?? (string) $resolvedId;
+
+        return [$resolvedId, $resolvedLabel];
+    }
+
+    private function mapGroupLabelToId(string $label): ?int
+    {
+        $needle = mb_strtolower(trim($label));
+        foreach (self::SPECIES_GROUPS as $id => $name) {
+            if (mb_strtolower($name) === $needle) {
+                return $id;
+            }
+        }
+        return null;
     }
 
     private function nullableString(mixed $value): ?string

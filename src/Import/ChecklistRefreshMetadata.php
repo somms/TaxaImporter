@@ -15,6 +15,23 @@ final class ChecklistRefreshMetadata
 
     public static function ensureTable(PDO $pdo): void
     {
+        // Avoid DDL inside an open transaction (PostgreSQL would implicitly commit).
+        if (self::tableExists($pdo)) {
+            return;
+        }
+
+        if (self::isSqlite($pdo)) {
+            $pdo->exec(<<<'SQL'
+                CREATE TABLE IF NOT EXISTS runner_checklist_refresh (
+                    source_key TEXT PRIMARY KEY,
+                    refreshed_at TEXT NOT NULL,
+                    row_count INTEGER,
+                    detail TEXT
+                )
+                SQL);
+            return;
+        }
+
         $pdo->exec(<<<'SQL'
             CREATE TABLE IF NOT EXISTS runner_checklist_refresh (
                 source_key TEXT PRIMARY KEY,
@@ -33,6 +50,25 @@ final class ChecklistRefreshMetadata
     public static function record(PDO $pdo, string $sourceKey, int $rowCount, array $detail = []): void
     {
         self::ensureTable($pdo);
+        $detailJson = json_encode($detail, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+
+        if (self::isSqlite($pdo)) {
+            $stmt = $pdo->prepare(<<<'SQL'
+                INSERT INTO runner_checklist_refresh (source_key, refreshed_at, row_count, detail)
+                VALUES (:key, datetime('now'), :count, :detail)
+                ON CONFLICT (source_key) DO UPDATE SET
+                    refreshed_at = excluded.refreshed_at,
+                    row_count = excluded.row_count,
+                    detail = excluded.detail
+                SQL);
+            $stmt->execute([
+                ':key' => $sourceKey,
+                ':count' => $rowCount,
+                ':detail' => $detailJson,
+            ]);
+            return;
+        }
+
         $stmt = $pdo->prepare(<<<'SQL'
             INSERT INTO runner_checklist_refresh (source_key, refreshed_at, row_count, detail)
             VALUES (:key, NOW(), :count, CAST(:detail AS jsonb))
@@ -44,9 +80,34 @@ final class ChecklistRefreshMetadata
         $stmt->execute([
             ':key' => $sourceKey,
             ':count' => $rowCount,
-            ':detail' => json_encode($detail, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            ':detail' => $detailJson,
         ]);
-        RunnerImportDatabase::grantRunnerReadOnly($pdo, self::TABLE);
+        // GRANT is DDL; skip while a transaction is open.
+        if (!$pdo->inTransaction()) {
+            RunnerImportDatabase::grantRunnerReadOnly($pdo, self::TABLE);
+        }
+    }
+
+    private static function isSqlite(PDO $pdo): bool
+    {
+        return $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+    }
+
+    private static function tableExists(PDO $pdo): bool
+    {
+        if (self::isSqlite($pdo)) {
+            $value = $pdo->query(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'runner_checklist_refresh' LIMIT 1"
+            )->fetchColumn();
+            return $value !== false;
+        }
+
+        $statement = $pdo->prepare(
+            'SELECT 1 FROM information_schema.tables
+             WHERE table_schema = current_schema() AND table_name = :table LIMIT 1'
+        );
+        $statement->execute([':table' => self::TABLE]);
+        return $statement->fetchColumn() !== false;
     }
 
     /**

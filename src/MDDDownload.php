@@ -2,7 +2,7 @@
 
 // Script para:
 // 1) Descargar la última versión de MDD.zip
-// 2) Descomprimirla en ./data/downloaded/MDD
+// 2) Descomprimirla en un directorio temporal escribible (omite __MACOSX)
 // 3) Crear/actualizar tablas mdd_species y mdd_synonyms según cabeceras CSV
 // 4) Borrar contenido previo y recargar datos desde los CSV
 
@@ -19,81 +19,97 @@ if (PHP_SAPI !== 'cli') {
 require_once __DIR__ . '/../vendor/autoload.php';
 
 use Somms\BV2Observation\Import\ChecklistRefreshMetadata;
+use Somms\BV2Observation\Import\DownloadWorkspace;
 use Somms\BV2Observation\Import\RunnerImportDatabase;
+
+DownloadWorkspace::useSpaciousTempDir();
 
 echo "=== Descarga e importación MDD ===\n";
 
 // -----------------------------------------------------------------------------
-// 1. Descarga de la MDD.zip
+// 1. Descarga de la MDD.zip → directorio temporal escribible
 // -----------------------------------------------------------------------------
 
 $defaultUrl = 'https://github.com/mammaldiversity/mammaldiversity.github.io/raw/refs/heads/master/assets/data/MDD.zip';
 $url = $argv[1] ?? $defaultUrl;
+$workDir = null;
+$zipFile = null;
 
+$cleanup = static function () use (&$workDir, &$zipFile): void {
+    if (is_string($zipFile) && is_file($zipFile)) {
+        @unlink($zipFile);
+        $zipFile = null;
+    }
+    if (is_string($workDir)) {
+        DownloadWorkspace::removeDirectory($workDir);
+        $workDir = null;
+    }
+};
+register_shutdown_function($cleanup);
+
+try {
 echo "Descargando MDD desde:\n  $url\n";
 
-$zipContent = @file_get_contents($url);
-if ($zipContent === false) {
-    die("Error descargando el archivo ZIP de MDD.\n");
-}
+$workDir = DownloadWorkspace::create('MDD');
+$zipFile = $workDir . DIRECTORY_SEPARATOR . 'MDD.zip';
+DownloadWorkspace::downloadToFile($url, $zipFile);
 
-$zipFile = tempnam(sys_get_temp_dir(), 'MDD_') . '.zip';
-if (file_put_contents($zipFile, $zipContent) === false) {
-    die("Error guardando el archivo ZIP temporal.\n");
-}
-
-echo "ZIP descargado en: $zipFile\n";
+echo "ZIP descargado en: $zipFile (" . filesize($zipFile) . " bytes)\n";
 
 // -----------------------------------------------------------------------------
-// 2. Descomprimir en ./data/downloaded/MDD
+// 2. Descomprimir (omite __MACOSX / AppleDouble)
 // -----------------------------------------------------------------------------
 
-$baseDir    = realpath(__DIR__ . '/..'); // proyecto
-$targetDir  = $baseDir . '/data/downloaded/MDD';
-
-if (!is_dir($targetDir) && !mkdir($targetDir, 0777, true) && !is_dir($targetDir)) {
-    die("No se pudo crear el directorio destino: $targetDir\n");
+$baseDir = realpath(__DIR__ . '/..'); // proyecto
+if ($baseDir === false) {
+    throw new RuntimeException('No se pudo resolver el directorio base del proyecto.');
 }
+$targetDir = $workDir;
 
 echo "Extrayendo ZIP en: $targetDir\n";
-
-$zip = new ZipArchive();
-if ($zip->open($zipFile) !== true) {
-    die("No se pudo abrir el ZIP con ZipArchive.\n");
-}
-
-if (!$zip->extractTo($targetDir)) {
-    $zip->close();
-    die("Error extrayendo el ZIP en $targetDir\n");
-}
-$zip->close();
+DownloadWorkspace::extractZip($zipFile, $targetDir);
+@unlink($zipFile);
+$zipFile = null;
 
 echo "Extracción completada.\n";
 
 // -----------------------------------------------------------------------------
 // 3. Localizar los CSV de datos
 //     - Especies:     MDD_v*species.csv
-//     - Sinónimos:    Species_Syn_v*.csv
+//     - Sinónimos:    Species_Syn_v*.csv (v2.3) o Species_Syn_Current_v*.csv (v2.5+)
 // -----------------------------------------------------------------------------
 
-function findSingleCsv(string $dir, string $pattern): string
+/**
+ * @param list<string>|string $patterns First matching pattern wins (prefer newer names first).
+ */
+function findSingleCsv(string $dir, array|string $patterns): string
 {
-    $files = glob($dir . '/' . $pattern);
-    if (!$files) {
-        die("No se ha encontrado ningún CSV con el patrón $pattern en $dir\n");
+    $patterns = is_array($patterns) ? $patterns : [$patterns];
+    foreach ($patterns as $pattern) {
+        $files = DownloadWorkspace::findFiles($dir, $pattern);
+        if ($files === []) {
+            continue;
+        }
+        // Si hay varios del mismo patrón, el "mayor" alfabético suele ser la última versión
+        $file = end($files);
+        echo "  Encontrado: $file\n";
+        return $file;
     }
-    // Si hay varios, tomamos el "mayor" por orden alfabético (suele ser la última versión)
-    sort($files, SORT_STRING);
-    $file = end($files);
-    echo "  Encontrado: $file\n";
-    return $file;
+
+    throw new RuntimeException(
+        'No se ha encontrado ningún CSV con el patrón ' . implode(' | ', $patterns) . " en {$dir}"
+    );
 }
 
 echo "Buscando CSV de especies...\n";
 $speciesCsv = findSingleCsv($targetDir, 'MDD_v*species.csv');
 
 echo "Buscando CSV de sinónimos...\n";
-$synCsv = findSingleCsv($targetDir, 'Species_Syn_v*.csv');
+$synCsv = findSingleCsv($targetDir, [
+    'Species_Syn_Current_v*.csv',
+    'Species_Syn_v*.csv',
+    'Species_Syn*.csv',
+]);
 
 // -----------------------------------------------------------------------------
 // 4. Leer configuración de los datasources YAML
@@ -103,18 +119,10 @@ $speciesConfigFile = $baseDir . '/config/datasources/mdd_species_database.yml';
 $synConfigFile     = $baseDir . '/config/datasources/mdd_synonyms_database.yml';
 
 echo "Leyendo configuración BD especies: $speciesConfigFile\n";
-try {
-    $speciesDbConfig = RunnerImportDatabase::loadBlock($speciesConfigFile, 'mdd_species_database');
-} catch (Throwable $e) {
-    die($e->getMessage() . "\n");
-}
+$speciesDbConfig = RunnerImportDatabase::loadBlock($speciesConfigFile, 'mdd_species_database');
 
 echo "Leyendo configuración BD sinónimos: $synConfigFile\n";
-try {
-    $synDbConfig = RunnerImportDatabase::loadBlock($synConfigFile, 'mdd_synonyms_database');
-} catch (Throwable $e) {
-    die($e->getMessage() . "\n");
-}
+$synDbConfig = RunnerImportDatabase::loadBlock($synConfigFile, 'mdd_synonyms_database');
 
 // -----------------------------------------------------------------------------
 // 5. Conectar a PostgreSQL
@@ -124,7 +132,7 @@ echo "Conectando a la base de datos...\n";
 try {
     $pdo = RunnerImportDatabase::connect($speciesDbConfig);
 } catch (PDOException $e) {
-    die("Error conectando a la base de datos: " . $e->getMessage() . "\n");
+    throw new RuntimeException('Error conectando a la base de datos: ' . $e->getMessage(), 0, $e);
 }
 
 $speciesTable = $speciesDbConfig['table_name'];   // mdd_species
@@ -141,7 +149,7 @@ function readCsvHeader(string $csvFile): array
 {
     $fh = fopen($csvFile, 'r');
     if ($fh === false) {
-        die("No se pudo abrir el CSV: $csvFile\n");
+        throw new RuntimeException("No se pudo abrir el CSV: {$csvFile}");
     }
 
     // Asumimos separador por defecto de MDD: coma
@@ -149,7 +157,7 @@ function readCsvHeader(string $csvFile): array
     fclose($fh);
 
     if ($header === false) {
-        die("No se pudo leer la cabecera del CSV: $csvFile\n");
+        throw new RuntimeException("No se pudo leer la cabecera del CSV: {$csvFile}");
     }
 
     // Limpiar espacios alrededor
@@ -187,7 +195,7 @@ function ensureTableMatchesCsv(PDO $pdo, string $tableName, array $columns): voi
             $colsSql[] = '"' . $col . '" TEXT';
         }
         if (empty($colsSql)) {
-            die("La cabecera CSV para la tabla $tableName está vacía.\n");
+            throw new RuntimeException("La cabecera CSV para la tabla {$tableName} está vacía.");
         }
 
         $createSql = sprintf(
@@ -255,7 +263,7 @@ function loadCsvIntoTable(PDO $pdo, string $tableName, string $csvFile, array $c
 
     $fh = fopen($csvFile, 'r');
     if ($fh === false) {
-        die("No se pudo abrir el CSV para lectura: $csvFile\n");
+        throw new RuntimeException("No se pudo abrir el CSV para lectura: {$csvFile}");
     }
 
     // Saltar cabecera
@@ -286,7 +294,7 @@ function loadCsvIntoTable(PDO $pdo, string $tableName, string $csvFile, array $c
     } catch (Throwable $e) {
         $pdo->rollBack();
         fclose($fh);
-        die("Error insertando datos en $tableName: " . $e->getMessage() . "\n");
+        throw new RuntimeException("Error insertando datos en {$tableName}: " . $e->getMessage(), 0, $e);
     }
 
     fclose($fh);
@@ -421,3 +429,9 @@ ChecklistRefreshMetadata::record($pdo, 'mdd', $speciesCount, [
 ]);
 
 echo "=== Proceso MDD completado con éxito. ===\n";
+} catch (Throwable $e) {
+    fwrite(STDERR, $e->getMessage() . "\n");
+    exit(1);
+} finally {
+    $cleanup();
+}

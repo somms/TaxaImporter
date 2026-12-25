@@ -14,8 +14,9 @@ en PostgreSQL y usarla como fuente remota de un pipeline.
 ## Preparar el CSV
 
 En **Taxa Runner Admin**, «Refresh MycoBank» sin subir fichero ejecuta
-`src/MycoBankDownload.php` (descarga el ZIP oficial, convierte la primera hoja del
-XLSX a CSV e importa).
+`src/MycoBankDownload.php` (descarga el ZIP oficial a un directorio temporal,
+convierte la primera hoja del XLSX a CSV e importa). El árbol `data/downloaded`
+del motor puede ir montado solo lectura en el runner.
 
 ### Manual
 
@@ -91,6 +92,10 @@ remote:
 
 El processor busca el nombre exacto y, si es sinónimo, resuelve el vigente con
 `current_mycobank_number`.
+
+Para placeholders de Observation (`Genus spec.` / `Taxon indet.`) comprueba el
+taxón superior en MycoBank y, si existe, asigna su `mycobank_number` (y nombre
+vigente), no el texto del placeholder.
 
 `name_status` expresa el estado nomenclatural (por ejemplo, `Legitimate`); no
 indica por sí solo que el nombre esté aceptado.

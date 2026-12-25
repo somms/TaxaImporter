@@ -12,15 +12,18 @@ if (PHP_SAPI !== 'cli') {
     die("Este script debe ejecutarse desde la línea de comandos.\n");
 }
 
+// Full multi-group SQLite exports exceed the default 128M when buffering a large group.
+ini_set('memory_limit', '512M');
+
 $baseDirectory = dirname(__DIR__);
 $downloadDirectory = $baseDirectory . '/data/downloaded/Observation.org';
 $configFile = $baseDirectory . '/config/datasources/obs_species_database.yml';
 
 /**
  * Uso:
+ *   php src/ObsImportGroup.php <archivo.csv|archivo.sqlite>   # todos los grupos del fichero
  *   php src/ObsImportGroup.php <speciesgroup_id> <archivo.csv|archivo.sqlite>
- *   php src/ObsImportGroup.php <archivo.sqlite>          # detecta el grupo
- *   php src/ObsImportGroup.php 11                       # interactivo / busca ficheros del grupo
+ *   php src/ObsImportGroup.php <speciesgroup_id>               # busca fichero del grupo
  */
 try {
     $config = RunnerImportDatabase::loadBlock($configFile, 'obs_species_database');
@@ -32,6 +35,8 @@ try {
     if ($speciesGroupId !== null) {
         $label = ObservationSpeciesImporter::SPECIES_GROUPS[$speciesGroupId] ?? 'desconocido';
         echo "Grupo: [{$speciesGroupId}] {$label}\n";
+    } else {
+        echo "Grupo: todos los presentes en el fichero\n";
     }
 
     $pdo = RunnerImportDatabase::connect($config);
@@ -78,8 +83,8 @@ function resolveInput(array $argv, string $downloadDirectory): array
     if ($arg1 === null) {
         throw new RuntimeException(
             "Uso:\n" .
-            "  php src/ObsImportGroup.php <archivo.sqlite>\n" .
-            "  php src/ObsImportGroup.php <speciesgroup_id> <archivo.csv|sqlite>\n" .
+            "  php src/ObsImportGroup.php <archivo.csv|sqlite>          # todos los grupos\n" .
+            "  php src/ObsImportGroup.php <speciesgroup_id> <archivo>\n" .
             "  php src/ObsImportGroup.php <speciesgroup_id>"
         );
     }
