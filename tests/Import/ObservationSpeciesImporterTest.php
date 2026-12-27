@@ -63,6 +63,28 @@ final class ObservationSpeciesImporterTest extends TestCase
             'SELECT source_key, row_count FROM runner_checklist_refresh ORDER BY source_key'
         )->fetchAll(PDO::FETCH_KEY_PAIR);
         self::assertEquals(['obs:1' => 2, 'obs:11' => 1], $meta);
+        self::assertSame(
+            0,
+            (int) $this->dest->query('SELECT synonym FROM obs_species WHERE id = 100')->fetchColumn()
+        );
+    }
+
+    public function testSqliteStoresSynonymFlagAsZeroOrOne(): void
+    {
+        $sqlite = new PDO('sqlite:' . $this->sourceSqlite, null, null, [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+        ]);
+        $sqlite->exec("INSERT INTO species_type (id, name) VALUES (2, 'synonym')");
+        $sqlite->exec(
+            "INSERT INTO species (id, name, scientific_name, type, parent, euring, authority, rank, \"group\")
+             VALUES (102, 'Robin synonym', 'Erithacus rubecula synonym', 2, 100, 0, 'L.', 10, 1)"
+        );
+
+        $importer = new ObservationSpeciesImporter($this->dest, 'obs_species');
+        $importer->import($this->sourceSqlite, 1);
+
+        self::assertSame(0, (int) $this->dest->query('SELECT synonym FROM obs_species WHERE id = 100')->fetchColumn());
+        self::assertSame(1, (int) $this->dest->query('SELECT synonym FROM obs_species WHERE id = 102')->fetchColumn());
     }
 
     public function testSqliteImportsOnlyRequestedGroupFromMultiGroupFile(): void

@@ -107,28 +107,39 @@ final class ObservationSpeciesImporter
                 ?? $groupNameById[$groupId]
                 ?? (string) $groupId;
 
-            $deleted = $this->deleteByGroupIds([$groupId]);
-            echo "Grupo {$groupId} ({$groupName}): eliminadas {$deleted} filas previas.\n";
+            $this->pdo->beginTransaction();
+            try {
+                $deleted = $this->deleteByGroupIds([$groupId]);
+                echo "Grupo {$groupId} ({$groupName}): eliminadas {$deleted} filas previas.\n";
 
-            $inserted = $this->importSqliteGroupStreaming(
-                $sqlite,
-                $groupId,
-                $groupNameById,
-                $familyById
-            );
-            if ($inserted === 0) {
-                if ($speciesGroupId !== null) {
-                    throw new RuntimeException("No hay filas para importar en el grupo {$groupId}.");
+                $inserted = $this->importSqliteGroupStreaming(
+                    $sqlite,
+                    $groupId,
+                    $groupNameById,
+                    $familyById
+                );
+                if ($inserted === 0) {
+                    if ($speciesGroupId !== null) {
+                        throw new RuntimeException("No hay filas para importar en el grupo {$groupId}.");
+                    }
+                    $this->pdo->rollBack();
+                    continue;
                 }
-                continue;
+
+                ChecklistRefreshMetadata::record(
+                    $this->pdo,
+                    ChecklistRefreshMetadata::obsKey($groupId),
+                    $inserted,
+                    ['speciesGroupId' => $groupId, 'label' => $groupName]
+                );
+                $this->pdo->commit();
+            } catch (Throwable $exception) {
+                if ($this->pdo->inTransaction()) {
+                    $this->pdo->rollBack();
+                }
+                throw $exception;
             }
 
-            ChecklistRefreshMetadata::record(
-                $this->pdo,
-                ChecklistRefreshMetadata::obsKey($groupId),
-                $inserted,
-                ['speciesGroupId' => $groupId, 'label' => $groupName]
-            );
             $totalInserted += $inserted;
             echo "Grupo {$groupId} ({$groupName}): {$inserted} filas importadas.\n";
         }
@@ -504,7 +515,8 @@ final class ObservationSpeciesImporter
             'plantlistid' => null,
             'name_order' => null,
             'name_code' => null,
-            'synonym' => $isSynonym,
+            // PDO pgsql binds PHP false as '', which PostgreSQL rejects for BOOLEAN.
+            'synonym' => $isSynonym ? 1 : 0,
             default => null,
         };
     }
@@ -620,12 +632,18 @@ final class ObservationSpeciesImporter
                 break;
             }
 
-            $this->pdo->beginTransaction();
+            $startedHere = false;
+            if (!$this->pdo->inTransaction()) {
+                $this->pdo->beginTransaction();
+                $startedHere = true;
+            }
             try {
                 $inserted += $this->insertRowsBatched($page, $pageSize);
-                $this->pdo->commit();
+                if ($startedHere) {
+                    $this->pdo->commit();
+                }
             } catch (Throwable $exception) {
-                if ($this->pdo->inTransaction()) {
+                if ($startedHere && $this->pdo->inTransaction()) {
                     $this->pdo->rollBack();
                 }
                 throw $exception;
